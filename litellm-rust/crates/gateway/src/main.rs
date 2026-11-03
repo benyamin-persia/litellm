@@ -135,7 +135,20 @@ async fn shutdown_signal() {
             }
         }
     }
-    #[cfg(not(unix))]
+    // Windows support exists for local CLI runs only, the proxy is never deployed on Windows. The supervisor
+    // stops the gateway with CTRL_BREAK_EVENT, which has to drain the same way SIGTERM does.
+    #[cfg(windows)]
+    {
+        match tokio::signal::windows::ctrl_break() {
+            Ok(mut ctrl_break) => {
+                tokio::select! { _ = tokio::signal::ctrl_c() => (), _ = ctrl_break.recv() => () }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = tokio::signal::ctrl_c().await;
     }
