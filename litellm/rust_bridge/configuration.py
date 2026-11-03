@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
 from enum import Enum, auto
 from functools import lru_cache
 from typing import Final
@@ -45,10 +44,6 @@ def _parse_env_bool(value: str | None) -> bool | None:
         return None
 
 
-def environment_switch(environ: Mapping[str, str]) -> bool | None:
-    return _parse_env_bool(environ.get(ENV_NAME))
-
-
 def decide(
     rollout: Rollout,
     *,
@@ -77,7 +72,7 @@ def decision(rollout: Rollout) -> Decision:
     return decide(
         rollout,
         process_override=_CONFIGURATION.override,
-        environment_override=environment_switch(os.environ),
+        environment_override=_parse_env_bool(os.getenv(ENV_NAME)),
     )
 
 

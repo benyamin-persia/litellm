@@ -1,12 +1,12 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, TypeAlias
+from typing import Annotated, Final, TypeAlias
 
-from pydantic import TypeAdapter
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 from typing_extensions import assert_never
 
-from litellm.rust_bridge.configuration import environment_switch
+from litellm.rust_bridge.configuration import ENV_NAME
 
 GATEWAY_FD: Final = "_LITELLM_GATEWAY_FD"
 PROXY_HEADERS: Final = "_LITELLM_GATEWAY_PROXY_HEADERS"
@@ -14,8 +14,22 @@ TRUSTED_PROXIES: Final = "FORWARDED_ALLOW_IPS"
 DEFAULT_TRUSTED_PROXIES: Final = "127.0.0.1"
 RUST_HOP: Final = "127.0.0.1"
 
-_FD: Final = TypeAdapter(int)
-_ENABLED: Final = TypeAdapter(bool)
+
+def _blank_as_unset(value: object) -> object:
+    stripped: Final = value.strip() if isinstance(value, str) else value
+    return None if stripped == "" else stripped
+
+
+_Switch: TypeAlias = Annotated[bool | None, BeforeValidator(_blank_as_unset)]
+
+
+class _ForwardEnvironment(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    rust: _Switch = Field(None, validation_alias=ENV_NAME)
+    listener_fd: int | None = Field(None, validation_alias=GATEWAY_FD)
+    proxy_headers: bool = Field(True, validation_alias=PROXY_HEADERS)
+    trusted_proxies: str = Field(DEFAULT_TRUSTED_PROXIES, validation_alias=TRUSTED_PROXIES)
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,14 +63,10 @@ def supervised_environment(listener_fd: int, proxy_headers: bool, trusted_proxie
 
 
 def rust_forward_mode(environ: Mapping[str, str]) -> RustForwardMode:
-    fd: Final = environ.get(GATEWAY_FD)
-    if fd is not None:
-        return Supervised(
-            _FD.validate_python(fd),
-            _ENABLED.validate_python(environ.get(PROXY_HEADERS, "true")),
-            environ.get(TRUSTED_PROXIES, DEFAULT_TRUSTED_PROXIES),
-        )
-    if environment_switch(environ):
+    parsed: Final = _ForwardEnvironment.model_validate(environ)
+    if parsed.listener_fd is not None:
+        return Supervised(parsed.listener_fd, parsed.proxy_headers, parsed.trusted_proxies)
+    if parsed.rust:
         return Supervisor()
     return Disabled()
 

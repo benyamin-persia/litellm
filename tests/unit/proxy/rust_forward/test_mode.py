@@ -2,6 +2,7 @@ from typing import Final
 
 import pytest
 import uvicorn
+from pydantic import ValidationError
 
 from litellm.proxy.proxy_cli import WORKER_APP, ProxyInitializationHelpers
 from litellm.proxy.rust_forward.mode import (
@@ -29,7 +30,8 @@ from litellm.proxy.rust_forward.mode import (
         ({"LITELLM_RUST": "yes"}, Supervisor()),
         ({"LITELLM_RUST": "on"}, Supervisor()),
         ({"LITELLM_RUST": " 1 "}, Supervisor()),
-        ({"LITELLM_RUST": "enabled"}, Disabled()),
+        ({"LITELLM_RUST": ""}, Disabled()),
+        ({"LITELLM_RUST": " "}, Disabled()),
         (
             {"LITELLM_RUST": "true", "_LITELLM_GATEWAY_FD": "17", "FORWARDED_ALLOW_IPS": "127.0.0.1,10.0.0.5"},
             Supervised(17, True, "127.0.0.1,10.0.0.5"),
@@ -38,6 +40,20 @@ from litellm.proxy.rust_forward.mode import (
 )
 def test_mode_is_resolved_from_environment(environ: dict[str, str], expected: RustForwardMode) -> None:
     assert rust_forward_mode(environ) == expected
+
+
+@pytest.mark.parametrize(
+    ("environ", "variable"),
+    [
+        ({"LITELLM_RUST": "enabled"}, "LITELLM_RUST"),
+        ({"LITELLM_RUST": "2"}, "LITELLM_RUST"),
+        ({"_LITELLM_GATEWAY_FD": "seventeen"}, "_LITELLM_GATEWAY_FD"),
+        ({"_LITELLM_GATEWAY_FD": "17", "_LITELLM_GATEWAY_PROXY_HEADERS": "maybe"}, "_LITELLM_GATEWAY_PROXY_HEADERS"),
+    ],
+)
+def test_invalid_forwarding_value_stops_startup_naming_the_variable(environ: dict[str, str], variable: str) -> None:
+    with pytest.raises(ValidationError, match=variable):
+        rust_forward_mode(environ)
 
 
 @pytest.mark.parametrize(
