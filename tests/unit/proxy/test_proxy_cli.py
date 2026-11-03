@@ -4244,12 +4244,18 @@ class TestRustForwardServer:
     ) -> None:
         from gunicorn.config import Config as GunicornConfig
 
-        from litellm.proxy.rust_forward.mode import Supervised, rust_forward_mode
+        from litellm.proxy.rust_forward.mode import InheritedFd, Supervised, rust_forward_mode
+        from litellm.proxy.rust_forward.platform import PrivateListener
+        from litellm.proxy.rust_forward.platform.posix import PosixPlatform
         from litellm.proxy.rust_forward.supervisor import python_spec
 
         monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
         _, server = self._server(["--run_gunicorn"] if gunicorn else [])
-        mode: Final = rust_forward_mode(python_spec(("litellm",), 17, 45555, server).env_overrides)
+        mode: Final = rust_forward_mode(
+            python_spec(
+                PosixPlatform(), ("litellm",), PrivateListener(InheritedFd(17), 45555, (17,)), server
+            ).env_overrides
+        )
         trusted: Final = (
             GunicornConfig().forwarded_allow_ips
             if gunicorn

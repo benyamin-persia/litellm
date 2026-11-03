@@ -3,7 +3,6 @@ import contextlib
 import os
 import shutil
 import signal
-import socket
 import sys
 import sysconfig
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
@@ -13,21 +12,19 @@ from functools import partial
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
-from pydantic import TypeAdapter
 from typing_extensions import assert_never
 
 from litellm.constants import GRACEFUL_SHUTDOWN_TEARDOWN_HEADROOM_SECONDS
 from litellm.proxy.rust_forward.mode import RUST_HOP, supervised_environment
+from litellm.proxy.rust_forward.platform import Platform, PrivateListener, SpawnOptions, current_platform
 from litellm.proxy.rust_forward.server import Listener, PythonServer, Server
 from litellm.rust_bridge.configuration import ENV_NAME
 
-_ADDRESS: Final = TypeAdapter(tuple[str, int])
 PROBE_INTERVAL_SECONDS: Final = 0.05
 
 
-def gateway_binary(scripts_dir: str) -> str | None:
-    name: Final = "litellm-gateway.exe" if os.name == "nt" else "litellm-gateway"
-    return shutil.which(name, path=scripts_dir)
+def gateway_binary(platform: Platform, scripts_dir: str) -> str | None:
+    return shutil.which(platform.gateway_name, path=scripts_dir)
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,13 +32,13 @@ class StartupError:
     reason: str
 
 
-def startup_check(server: PythonServer, binary: str | None) -> str | StartupError:
+def startup_check(platform: Platform, server: PythonServer, binary: str | None) -> str | StartupError:
     if server.server in (Server.HYPERCORN, Server.GRANIAN):
         return StartupError(f"{ENV_NAME} does not support {server.server.value}")
+    if server.server not in platform.servers:
+        return StartupError(f"{ENV_NAME} does not support {server.server.value} on {platform.name}")
     if server.listener is not Listener.TCP:
         return StartupError(f"{ENV_NAME} does not support {server.listener.value} on the public port")
-    if os.name != "posix":
-        return StartupError(f"{ENV_NAME} requires POSIX inherited sockets and process signals")
     if binary is None:
         return StartupError(
             f"{ENV_NAME} requires the litellm-gateway binary. Install litellm[proxy] in this environment"
@@ -155,18 +152,20 @@ def step(state: State, event: Event) -> tuple[State, tuple[Signal, ...]]:
 class ChildSpec:
     argv: tuple[str, ...]
     env_overrides: Mapping[str, str]
-    pass_fds: tuple[int, ...]
+    spawn: SpawnOptions
 
 
-def python_spec(command: Sequence[str], listener_fd: int, upstream_port: int, server: PythonServer) -> ChildSpec:
+def python_spec(
+    platform: Platform, command: Sequence[str], private: PrivateListener, server: PythonServer
+) -> ChildSpec:
     return ChildSpec(
-        argv=(*command, "--port", str(upstream_port)),
-        env_overrides=supervised_environment(listener_fd, server.proxy_headers, server.trusted_proxies),
-        pass_fds=(listener_fd,),
+        argv=(*command, "--port", str(private.port)),
+        env_overrides=supervised_environment(private.listener, server.proxy_headers, server.trusted_proxies),
+        spawn=platform.spawn_options(private.pass_fds),
     )
 
 
-def rust_spec(binary: str, upstream_port: int, server: PythonServer) -> ChildSpec:
+def rust_spec(platform: Platform, binary: str, upstream_port: int, server: PythonServer) -> ChildSpec:
     return ChildSpec(
         argv=(binary,),
         env_overrides=MappingProxyType(
@@ -180,25 +179,18 @@ def rust_spec(binary: str, upstream_port: int, server: PythonServer) -> ChildSpe
                 ),
             }
         ),
-        pass_fds=(),
+        spawn=platform.spawn_options(()),
     )
-
-
-def private_socket() -> socket.socket:
-    private: Final = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    private.bind((RUST_HOP, 0))
-    return private
 
 
 async def _spawn(spec: ChildSpec) -> asyncio.subprocess.Process:
     return await asyncio.create_subprocess_exec(
-        *spec.argv, env={**os.environ, **spec.env_overrides}, pass_fds=spec.pass_fds, start_new_session=True
+        *spec.argv,
+        env={**os.environ, **spec.env_overrides},
+        pass_fds=spec.spawn.pass_fds,
+        start_new_session=spec.spawn.start_new_session,
+        creationflags=spec.spawn.creationflags,
     )
-
-
-def _terminate_group(process: asyncio.subprocess.Process) -> None:
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGTERM)
 
 
 async def _report_exit(child: Child, process: asyncio.subprocess.Process, events: asyncio.Queue[Event]) -> None:
@@ -222,13 +214,13 @@ async def _report_listening(port: int, events: asyncio.Queue[Event]) -> None:
 
 @contextlib.asynccontextmanager
 async def _running(
-    child: Child, process: asyncio.subprocess.Process, events: asyncio.Queue[Event]
+    platform: Platform, child: Child, process: asyncio.subprocess.Process, events: asyncio.Queue[Event]
 ) -> AsyncGenerator[None]:
     waiter: Final = asyncio.create_task(_report_exit(child, process, events))
     try:
         yield
     finally:
-        _terminate_group(process)
+        platform.stop_group(process)
         await waiter
 
 
@@ -243,6 +235,7 @@ async def _in_background(work: Coroutine[None, None, None]) -> AsyncGenerator[No
 
 
 async def _drive(
+    platform: Platform,
     state: State,
     events: asyncio.Queue[Event],
     children: Mapping[Child, asyncio.subprocess.Process],
@@ -252,29 +245,29 @@ async def _drive(
         return state.code
     following, signals = step(state, await events.get())
     for sent in signals:
-        with contextlib.suppress(ProcessLookupError):
-            children[sent.child].send_signal(sent.signum)
+        platform.signal_child(children[sent.child], sent.signum)
     if not (isinstance(state, Starting) and isinstance(following, Running)):
-        return await _drive(following, events, children, start_rust)
+        return await _drive(platform, following, events, children, start_rust)
     rust: Final = await start_rust()
-    async with _running(Child.RUST, rust, events):
-        return await _drive(following, events, MappingProxyType({**children, Child.RUST: rust}), start_rust)
+    async with _running(platform, Child.RUST, rust, events):
+        return await _drive(platform, following, events, MappingProxyType({**children, Child.RUST: rust}), start_rust)
 
 
-async def _supervise(binary: str, command: Sequence[str], server: PythonServer) -> ExitCode:
-    loop: Final = asyncio.get_running_loop()
+async def _supervise(platform: Platform, binary: str, command: Sequence[str], server: PythonServer) -> ExitCode:
     events: Final[asyncio.Queue[Event]] = asyncio.Queue()
-    for signum in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(signum, events.put_nowait, Stop(signum))
-    with private_socket() as private:
-        _, upstream_port = _ADDRESS.validate_python(private.getsockname())
-        python: Final = await _spawn(python_spec(command, private.fileno(), upstream_port, server))
-    async with _running(Child.PYTHON, python, events), _in_background(_report_listening(upstream_port, events)):
+    platform.catch_stop(asyncio.get_running_loop(), lambda signum: events.put_nowait(Stop(signum)))
+    with platform.private_listener() as private:
+        python: Final = await _spawn(python_spec(platform, command, private, server))
+    async with (
+        _running(platform, Child.PYTHON, python, events),
+        _in_background(_report_listening(private.port, events)),
+    ):
         return await _drive(
+            platform,
             Starting(),
             events,
             MappingProxyType({Child.PYTHON: python}),
-            partial(_spawn, rust_spec(binary, upstream_port, server)),
+            partial(_spawn, rust_spec(platform, binary, private.port, server)),
         )
 
 
@@ -287,18 +280,20 @@ def supervise(
     command: Sequence[str],
     before_start: Callable[[], None] = _nothing_to_prepare,
     scripts_dir: str = sysconfig.get_path("scripts"),
+    platform: Platform | None = None,
 ) -> int:
     """Serve ``server``'s public port from Rust and run ``command`` behind it, or say why that cannot start.
 
     ``before_start`` runs only once forwarding is known to be possible, so a refused start leaves nothing behind.
     """
-    checked: Final = startup_check(server, gateway_binary(scripts_dir))
+    chosen: Final = current_platform() if platform is None else platform
+    checked: Final = startup_check(chosen, server, gateway_binary(chosen, scripts_dir))
     if isinstance(checked, StartupError):
         sys.stderr.write(f"{checked.reason}\n")
         return ExitCode.CHILD_FAILED
     before_start()
     try:
-        return asyncio.run(_supervise(checked, command, server))
+        return asyncio.run(_supervise(chosen, checked, command, server))
     except OSError as error:
         sys.stderr.write(f"Rust gateway startup failed: {error}\n")
         return ExitCode.CHILD_FAILED

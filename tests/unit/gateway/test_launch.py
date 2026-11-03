@@ -20,7 +20,7 @@ from gateway.launch import GATEWAY_APP, main, pool_database_url, python_server, 
 from litellm.proxy.db.db_url_settings import DatabaseURLSettings
 from litellm.proxy.db.pgbouncer import PGBOUNCER_POOLED_ENV_VAR, PgBouncerError, PgBouncerSettings
 from litellm.proxy.proxy_server import app as proxy_app
-from litellm.proxy.rust_forward.mode import Supervised, uvicorn_flags
+from litellm.proxy.rust_forward.mode import AssignedPort, InheritedFd, Supervised, uvicorn_flags
 from litellm.proxy.rust_forward.server import Listener
 from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 
@@ -190,14 +190,21 @@ class TestUvicornArgv:
         assert python_server(argv).graceful_timeout_seconds == graceful
 
     def test_supervised_listener_uses_the_inherited_loopback_socket(self):
-        supervised: Final = uvicorn_flags(Supervised(17, True, "127.0.0.1"))
+        supervised: Final = uvicorn_flags(Supervised(InheritedFd(17), True, "127.0.0.1"))
         params: Final = _uvicorn_params((*uvicorn_argv(("--workers", "2"), {}), *supervised))
         assert params["fd"] == 17
         assert params["workers"] == 2
 
+    def test_assigned_port_listener_binds_only_loopback(self):
+        supervised: Final = uvicorn_flags(Supervised(AssignedPort(45556), True, "127.0.0.1"))
+        params: Final = _uvicorn_params((*uvicorn_argv(("--host", "0.0.0.0", "--port", "4000"), {}), *supervised))
+        assert (params["host"], params["port"], params["fd"]) == ("127.0.0.1", 45556, None)
+
     @pytest.mark.parametrize("argv", [(), ("--proxy-headers",), ("--forwarded-allow-ips=*",)])
     def test_private_hop_leaves_proxy_headers_to_the_app(self, argv: tuple[str, ...]):
-        params: Final = _uvicorn_params((*uvicorn_argv(argv, {}), *uvicorn_flags(Supervised(17, True, "*"))))
+        params: Final = _uvicorn_params(
+            (*uvicorn_argv(argv, {}), *uvicorn_flags(Supervised(InheritedFd(17), True, "*")))
+        )
         assert params["proxy_headers"] is False
 
     def test_direct_listener_keeps_explicit_proxy_header_options(self):
