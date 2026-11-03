@@ -1,6 +1,5 @@
 import functools
 import signal
-import socket
 import sys
 from pathlib import Path
 from typing import Final
@@ -18,13 +17,14 @@ from litellm.proxy.rust_forward.supervisor import (
     ExitCode,
     Exited,
     Finished,
+    Listening,
     Running,
     Signal,
+    Starting,
     StartupError,
     State,
     Stop,
     gateway_binary,
-    private_listener,
     python_spec,
     rust_spec,
     startup_check,
@@ -116,14 +116,28 @@ def test_binary_is_found_only_in_the_environment_scripts_dir(tmp_path: Path, mon
     assert gateway_binary(str(elsewhere)) == str(binary)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="macOS caps every listen backlog at kern.ipc.somaxconn, 128")
-def test_private_listener_queues_a_startup_burst_while_python_boots() -> None:
-    with private_listener() as listener:
-        clients: Final = tuple(socket.create_connection(listener.getsockname(), timeout=1) for _ in range(512))
-        queued: Final = tuple(listener.accept()[0] for _ in clients)
-        assert {peer.getpeername() for peer in queued} == {client.getsockname() for client in clients}
-        for connection in (*clients, *queued):
-            connection.close()
+PYTHON_CHILD: Final = """
+import os, pathlib, socket, time
+time.sleep(0.5)
+pathlib.Path(os.environ["MARKERS"], "listening").touch()
+listener = socket.socket(fileno=int(os.environ["_LITELLM_GATEWAY_FD"]))
+listener.listen()
+time.sleep(10)
+"""
+RUST_CHILD: Final = """
+import os, pathlib
+markers = pathlib.Path(os.environ["MARKERS"])
+(markers / "rust_saw_python_listening").write_text(str((markers / "listening").exists()))
+"""
+
+
+def test_rust_opens_the_public_port_only_once_python_listens(tmp_path: Path) -> None:
+    gateway: Final = tmp_path / "litellm-gateway"
+    gateway.write_text(f"#!{sys.executable} -I\n{RUST_CHILD}")
+    gateway.chmod(0o755)
+    command: Final = (sys.executable, "-I", "-c", PYTHON_CHILD)
+    supervise(_server(), command, {"MARKERS": str(tmp_path)}, scripts_dir=str(tmp_path))
+    assert (tmp_path / "rust_saw_python_listening").read_text() == "True"
 
 
 def _fold(events: tuple[Event, ...]) -> tuple[State, tuple[Signal, ...]]:
@@ -132,36 +146,43 @@ def _fold(events: tuple[Event, ...]) -> tuple[State, tuple[Signal, ...]]:
         following, signals = step(state, event)
         return following, (*sent, *signals)
 
-    return functools.reduce(advance, events, (Running(), ()))
+    return functools.reduce(advance, events, (Starting(), ()))
 
 
 RUST: Final = Child.RUST
 PYTHON: Final = Child.PYTHON
+UP: Final = Listening()
 BOTH_TERM: Final = (Signal(RUST, TERM), Signal(PYTHON, TERM))
+BOTH_DRAINING: Final = Draining(frozenset({RUST, PYTHON}))
+CLEAN: Final = Finished(ExitCode.CLEAN)
+FAILED: Final = Finished(ExitCode.CHILD_FAILED)
 
 
 @pytest.mark.parametrize(
-    ("events", "signals", "code"),
+    ("events", "signals", "state"),
     [
-        ((Stop(TERM),), BOTH_TERM, None),
-        ((Stop(TERM), Exited(RUST, 0), Exited(PYTHON, 0)), BOTH_TERM, ExitCode.CLEAN),
-        ((Stop(TERM), Exited(PYTHON, 0), Exited(RUST, 0)), BOTH_TERM, ExitCode.CLEAN),
+        ((), (), Starting()),
+        ((UP,), (), Running()),
+        ((UP, Stop(TERM)), BOTH_TERM, BOTH_DRAINING),
+        ((UP, Stop(TERM), Exited(RUST, 0), Exited(PYTHON, 0)), BOTH_TERM, CLEAN),
+        ((UP, Stop(TERM), Exited(PYTHON, 0), Exited(RUST, 0)), BOTH_TERM, CLEAN),
         (
-            (Stop(INT), Stop(INT), Exited(RUST, 0), Exited(PYTHON, 0)),
+            (UP, Stop(INT), Stop(INT), Exited(RUST, 0), Exited(PYTHON, 0)),
             (Signal(RUST, INT), Signal(PYTHON, INT)),
-            ExitCode.CLEAN,
+            CLEAN,
         ),
-        ((Stop(TERM), Exited(RUST, 0), Exited(RUST, 0)), BOTH_TERM, ExitCode.CHILD_FAILED),
-        ((Stop(TERM), Exited(RUST, 1)), BOTH_TERM, ExitCode.CHILD_FAILED),
-        ((Stop(TERM), Exited(RUST, 0), Exited(PYTHON, 1)), BOTH_TERM, ExitCode.CHILD_FAILED),
-        ((Exited(PYTHON, 0),), (), ExitCode.CHILD_FAILED),
-        ((Exited(RUST, 1),), (), ExitCode.CHILD_FAILED),
-        ((Exited(RUST, 1), Stop(TERM), Exited(PYTHON, 0)), (), ExitCode.CHILD_FAILED),
+        ((UP, Stop(TERM), Exited(RUST, 0), Exited(RUST, 0)), BOTH_TERM, FAILED),
+        ((UP, Stop(TERM), Exited(RUST, 1)), BOTH_TERM, FAILED),
+        ((UP, Stop(TERM), Exited(RUST, 0), Exited(PYTHON, 1)), BOTH_TERM, FAILED),
+        ((UP, Exited(PYTHON, 0)), (), FAILED),
+        ((UP, Exited(RUST, 1)), (), FAILED),
+        ((UP, Exited(RUST, 1), Stop(TERM), Exited(PYTHON, 0)), (), FAILED),
+        ((Exited(PYTHON, 1),), (), FAILED),
+        ((Stop(TERM), UP, Exited(PYTHON, 0)), (Signal(PYTHON, TERM),), CLEAN),
+        ((Stop(TERM), Exited(PYTHON, 1)), (Signal(PYTHON, TERM),), FAILED),
     ],
 )
-def test_supervisor_stops_both_children_at_once_and_fails_on_unasked_exit(
-    events: tuple[Event, ...], signals: tuple[Signal, ...], code: ExitCode | None
+def test_supervisor_starts_rust_once_python_listens_and_stops_both_at_once(
+    events: tuple[Event, ...], signals: tuple[Signal, ...], state: State
 ) -> None:
-    state, sent = _fold(events)
-    assert sent == signals
-    assert state == (Draining(frozenset({RUST, PYTHON})) if code is None else Finished(code))
+    assert _fold(events) == (state, signals)

@@ -6,9 +6,10 @@ import signal
 import socket
 import sys
 import sysconfig
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum, IntEnum
+from functools import partial
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
@@ -21,9 +22,7 @@ from litellm.proxy.rust_forward.server import Listener, PythonServer, Server
 from litellm.rust_bridge.configuration import ENV_NAME
 
 _ADDRESS: Final = TypeAdapter(tuple[str, int])
-# What uvicorn and gunicorn listen with once they boot. Rust accepts traffic while Python is still booting, so the
-# private socket needs it from the start; `listen()` alone queues at most 128 and refuses a startup burst.
-PRIVATE_BACKLOG: Final = 2048
+PROBE_INTERVAL_SECONDS: Final = 0.05
 
 
 def gateway_binary(scripts_dir: str) -> str | None:
@@ -78,6 +77,17 @@ class Exited:
 
 
 @dataclass(frozen=True, slots=True)
+class Listening:
+    pass
+
+
+# Python alone takes no connections until it has booted, so Rust only opens the public port once Python listens.
+@dataclass(frozen=True, slots=True)
+class Starting:
+    pass
+
+
+@dataclass(frozen=True, slots=True)
 class Running:
     pass
 
@@ -98,23 +108,35 @@ class Signal:
     signum: signal.Signals
 
 
-Event: TypeAlias = Stop | Exited
-State: TypeAlias = Running | Draining | Finished
+Event: TypeAlias = Stop | Exited | Listening
+State: TypeAlias = Starting | Running | Draining | Finished
 
 
 def step(state: State, event: Event) -> tuple[State, tuple[Signal, ...]]:
     match state:
+        case Starting():
+            match event:
+                case Listening():
+                    return Running(), ()
+                case Stop(signum):
+                    return Draining(frozenset({Child.PYTHON})), (Signal(Child.PYTHON, signum),)
+                case Exited():
+                    return Finished(ExitCode.CHILD_FAILED), ()
+                case _:
+                    assert_never(event)
         case Running():
             match event:
                 case Stop(signum):
                     return Draining(frozenset(SHUTDOWN_ORDER)), tuple(Signal(child, signum) for child in SHUTDOWN_ORDER)
                 case Exited():
                     return Finished(ExitCode.CHILD_FAILED), ()
+                case Listening():
+                    return state, ()
                 case _:
                     assert_never(event)
         case Draining(running):
             match event:
-                case Stop():
+                case Stop() | Listening():
                     return state, ()
                 case Exited(child, code) if child in running and code == 0:
                     remaining: Final = running - {child}
@@ -167,10 +189,9 @@ def rust_spec(binary: str, upstream_port: int, server: PythonServer, environ: Ma
     )
 
 
-def private_listener() -> socket.socket:
+def private_socket() -> socket.socket:
     private: Final = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     private.bind((RUST_HOP, 0))
-    private.listen(PRIVATE_BACKLOG)
     return private
 
 
@@ -189,8 +210,48 @@ async def _report_exit(child: Child, process: asyncio.subprocess.Process, events
     events.put_nowait(Exited(child, await process.wait()))
 
 
+async def _accepts(port: int) -> bool:
+    try:
+        _, writer = await asyncio.wait_for(asyncio.open_connection(RUST_HOP, port), PROBE_INTERVAL_SECONDS)
+    except (OSError, asyncio.TimeoutError):
+        return False
+    writer.close()
+    return True
+
+
+async def _report_listening(port: int, events: asyncio.Queue[Event]) -> None:
+    while not await _accepts(port):
+        await asyncio.sleep(PROBE_INTERVAL_SECONDS)
+    events.put_nowait(Listening())
+
+
+@contextlib.asynccontextmanager
+async def _running(
+    child: Child, process: asyncio.subprocess.Process, events: asyncio.Queue[Event]
+) -> AsyncGenerator[None]:
+    waiter: Final = asyncio.create_task(_report_exit(child, process, events))
+    try:
+        yield
+    finally:
+        _terminate_group(process)
+        await waiter
+
+
+@contextlib.asynccontextmanager
+async def _in_background(work: Coroutine[None, None, None]) -> AsyncGenerator[None]:
+    task: Final = asyncio.create_task(work)
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def _drive(
-    state: State, events: asyncio.Queue[Event], children: Mapping[Child, asyncio.subprocess.Process]
+    state: State,
+    events: asyncio.Queue[Event],
+    children: Mapping[Child, asyncio.subprocess.Process],
+    start_rust: Callable[[], Awaitable[asyncio.subprocess.Process]],
 ) -> ExitCode:
     if isinstance(state, Finished):
         return state.code
@@ -198,7 +259,11 @@ async def _drive(
     for sent in signals:
         with contextlib.suppress(ProcessLookupError):
             children[sent.child].send_signal(sent.signum)
-    return await _drive(following, events, children)
+    if not (isinstance(state, Starting) and isinstance(following, Running)):
+        return await _drive(following, events, children, start_rust)
+    rust: Final = await start_rust()
+    async with _running(Child.RUST, rust, events):
+        return await _drive(following, events, MappingProxyType({**children, Child.RUST: rust}), start_rust)
 
 
 async def _supervise(binary: str, command: Sequence[str], server: PythonServer, environ: Mapping[str, str]) -> ExitCode:
@@ -206,25 +271,16 @@ async def _supervise(binary: str, command: Sequence[str], server: PythonServer, 
     events: Final[asyncio.Queue[Event]] = asyncio.Queue()
     for signum in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(signum, events.put_nowait, Stop(signum))
-    with private_listener() as private:
+    with private_socket() as private:
         _, upstream_port = _ADDRESS.validate_python(private.getsockname())
         python: Final = await _spawn(python_spec(command, private.fileno(), upstream_port, server, environ))
-        try:
-            rust: Final = await _spawn(rust_spec(binary, upstream_port, server, environ))
-        except OSError:
-            _terminate_group(python)
-            await python.wait()
-            raise
-    children: Final = MappingProxyType({Child.RUST: rust, Child.PYTHON: python})
-    waiters: Final = tuple(
-        asyncio.create_task(_report_exit(child, process, events)) for child, process in children.items()
-    )
-    try:
-        return await _drive(Running(), events, children)
-    finally:
-        for process in children.values():
-            _terminate_group(process)
-        await asyncio.gather(*waiters)
+    async with _running(Child.PYTHON, python, events), _in_background(_report_listening(upstream_port, events)):
+        return await _drive(
+            Starting(),
+            events,
+            MappingProxyType({Child.PYTHON: python}),
+            partial(_spawn, rust_spec(binary, upstream_port, server, environ)),
+        )
 
 
 def _nothing_to_prepare() -> None:
@@ -236,12 +292,13 @@ def supervise(
     command: Sequence[str],
     environ: Mapping[str, str],
     before_start: Callable[[], None] = _nothing_to_prepare,
+    scripts_dir: str = sysconfig.get_path("scripts"),
 ) -> int:
     """Serve ``server``'s public port from Rust and run ``command`` behind it, or say why that cannot start.
 
     ``before_start`` runs only once forwarding is known to be possible, so a refused start leaves nothing behind.
     """
-    checked: Final = startup_check(server, gateway_binary(sysconfig.get_path("scripts")))
+    checked: Final = startup_check(server, gateway_binary(scripts_dir))
     if isinstance(checked, StartupError):
         sys.stderr.write(f"{checked.reason}\n")
         return ExitCode.CHILD_FAILED
