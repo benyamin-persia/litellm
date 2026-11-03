@@ -1362,7 +1362,7 @@ def run_server(
             tls=any((ssl_keyfile_path, ssl_certfile_path, ciphers)),
         )
         raise SystemExit(
-            supervise(server, (sys.executable, "-m", "litellm.proxy.proxy_cli", *sys.argv[1:]), os.environ)
+            supervise(server, (sys.executable, "-m", "litellm.proxy.proxy_cli", *sys.argv[1:]))
         )
 
     args: Final = locals()

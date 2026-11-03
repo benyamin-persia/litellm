@@ -154,28 +154,23 @@ def step(state: State, event: Event) -> tuple[State, tuple[Signal, ...]]:
 @dataclass(frozen=True, slots=True)
 class ChildSpec:
     argv: tuple[str, ...]
-    env: Mapping[str, str]
+    env_overrides: Mapping[str, str]
     pass_fds: tuple[int, ...]
 
 
-def python_spec(
-    command: Sequence[str], listener_fd: int, upstream_port: int, server: PythonServer, environ: Mapping[str, str]
-) -> ChildSpec:
+def python_spec(command: Sequence[str], listener_fd: int, upstream_port: int, server: PythonServer) -> ChildSpec:
     return ChildSpec(
         argv=(*command, "--port", str(upstream_port)),
-        env=MappingProxyType(
-            {**environ, **supervised_environment(listener_fd, server.proxy_headers, server.trusted_proxies)}
-        ),
+        env_overrides=supervised_environment(listener_fd, server.proxy_headers, server.trusted_proxies),
         pass_fds=(listener_fd,),
     )
 
 
-def rust_spec(binary: str, upstream_port: int, server: PythonServer, environ: Mapping[str, str]) -> ChildSpec:
+def rust_spec(binary: str, upstream_port: int, server: PythonServer) -> ChildSpec:
     return ChildSpec(
         argv=(binary,),
-        env=MappingProxyType(
+        env_overrides=MappingProxyType(
             {
-                **environ,
                 "LITELLM_FORWARD_UPSTREAM": f"http://{RUST_HOP}:{upstream_port}",
                 "LITELLM_FORWARD_HOST": server.host,
                 "LITELLM_FORWARD_PORT": str(server.port),
@@ -197,7 +192,7 @@ def private_socket() -> socket.socket:
 
 async def _spawn(spec: ChildSpec) -> asyncio.subprocess.Process:
     return await asyncio.create_subprocess_exec(
-        *spec.argv, env=dict(spec.env), pass_fds=spec.pass_fds, start_new_session=True
+        *spec.argv, env={**os.environ, **spec.env_overrides}, pass_fds=spec.pass_fds, start_new_session=True
     )
 
 
@@ -266,20 +261,20 @@ async def _drive(
         return await _drive(following, events, MappingProxyType({**children, Child.RUST: rust}), start_rust)
 
 
-async def _supervise(binary: str, command: Sequence[str], server: PythonServer, environ: Mapping[str, str]) -> ExitCode:
+async def _supervise(binary: str, command: Sequence[str], server: PythonServer) -> ExitCode:
     loop: Final = asyncio.get_running_loop()
     events: Final[asyncio.Queue[Event]] = asyncio.Queue()
     for signum in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(signum, events.put_nowait, Stop(signum))
     with private_socket() as private:
         _, upstream_port = _ADDRESS.validate_python(private.getsockname())
-        python: Final = await _spawn(python_spec(command, private.fileno(), upstream_port, server, environ))
+        python: Final = await _spawn(python_spec(command, private.fileno(), upstream_port, server))
     async with _running(Child.PYTHON, python, events), _in_background(_report_listening(upstream_port, events)):
         return await _drive(
             Starting(),
             events,
             MappingProxyType({Child.PYTHON: python}),
-            partial(_spawn, rust_spec(binary, upstream_port, server, environ)),
+            partial(_spawn, rust_spec(binary, upstream_port, server)),
         )
 
 
@@ -290,7 +285,6 @@ def _nothing_to_prepare() -> None:
 def supervise(
     server: PythonServer,
     command: Sequence[str],
-    environ: Mapping[str, str],
     before_start: Callable[[], None] = _nothing_to_prepare,
     scripts_dir: str = sysconfig.get_path("scripts"),
 ) -> int:
@@ -304,7 +298,7 @@ def supervise(
         return ExitCode.CHILD_FAILED
     before_start()
     try:
-        return asyncio.run(_supervise(checked, command, server, environ))
+        return asyncio.run(_supervise(checked, command, server))
     except OSError as error:
         sys.stderr.write(f"Rust gateway startup failed: {error}\n")
         return ExitCode.CHILD_FAILED

@@ -43,25 +43,24 @@ def _server(
 
 
 def test_python_child_serves_the_private_socket_with_the_operators_trust() -> None:
-    spec: Final = python_spec(("python",), 17, 45555, _server(trusted_proxies="10.0.0.5"), {"KEEP": "1"})
-    assert rust_forward_mode(spec.env) == Supervised(17, False, "10.0.0.5")
-    assert (spec.env["KEEP"], spec.pass_fds) == ("1", (17,))
+    spec: Final = python_spec(("python",), 17, 45555, _server(trusted_proxies="10.0.0.5"))
+    assert rust_forward_mode(spec.env_overrides) == Supervised(17, False, "10.0.0.5")
+    assert spec.pass_fds == (17,)
 
 
 def test_python_child_keeps_the_public_host_and_its_options() -> None:
     arguments: Final = ("--host", "0.0.0.0", "--port", "4000", "--num_workers", "2", "--reload")
-    spec: Final = python_spec(arguments, 17, 45555, _server(), {})
+    spec: Final = python_spec(arguments, 17, 45555, _server())
     params: Final = run_server.make_context("litellm", list(spec.argv)).params
     assert (params["host"], params["port"]) == ("0.0.0.0", 45555)
     assert (params["num_workers"], params["reload"]) == (2, True)
 
 
 def test_rust_child_serves_public_port_and_forwards_to_private_listener() -> None:
-    spec: Final = rust_spec("gateway", 45555, _server(), {"RUST_LOG": "info"})
+    spec: Final = rust_spec("gateway", 45555, _server())
     assert spec.argv == ("gateway",)
     assert spec.pass_fds == ()
-    assert dict(spec.env) == {
-        "RUST_LOG": "info",
+    assert dict(spec.env_overrides) == {
         "LITELLM_FORWARD_UPSTREAM": "http://127.0.0.1:45555",
         "LITELLM_FORWARD_HOST": "0.0.0.0",
         "LITELLM_FORWARD_PORT": "4000",
@@ -88,7 +87,7 @@ def test_unsupported_servers_are_refused_before_anything_starts(
 ) -> None:
     assert startup_check(server, "gateway") == StartupError(reason)
     prepared: Final[list[bool]] = []
-    assert supervise(server, ("python",), {}, before_start=lambda: prepared.append(True)) == ExitCode.CHILD_FAILED
+    assert supervise(server, ("python",), before_start=lambda: prepared.append(True)) == ExitCode.CHILD_FAILED
     assert (capsys.readouterr().err, prepared) == (f"{reason}\n", [])
 
 
@@ -131,12 +130,13 @@ markers = pathlib.Path(os.environ["MARKERS"])
 """
 
 
-def test_rust_opens_the_public_port_only_once_python_listens(tmp_path: Path) -> None:
+def test_rust_opens_the_public_port_only_once_python_listens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MARKERS", str(tmp_path))
     gateway: Final = tmp_path / "litellm-gateway"
     gateway.write_text(f"#!{sys.executable} -I\n{RUST_CHILD}")
     gateway.chmod(0o755)
     command: Final = (sys.executable, "-I", "-c", PYTHON_CHILD)
-    supervise(_server(), command, {"MARKERS": str(tmp_path)}, scripts_dir=str(tmp_path))
+    supervise(_server(), command, scripts_dir=str(tmp_path))
     assert (tmp_path / "rust_saw_python_listening").read_text() == "True"
 
 

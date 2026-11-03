@@ -141,7 +141,7 @@ def main(argv: Sequence[str], serve: Callable[[Sequence[str]], None] = _serve) -
             serve(uvicorn_argv(argv, os.environ))
         case Supervisor():
             command: Final = (sys.executable, "-m", "gateway.launch", *argv)
-            sys.exit(supervise(python_server(argv), command, os.environ, before_start=configure_database))
+            sys.exit(supervise(python_server(argv), command, before_start=configure_database))
         case Supervised():
             serve((*uvicorn_argv(argv, os.environ), *uvicorn_flags(mode)))
         case _:

@@ -4249,7 +4249,7 @@ class TestRustForwardServer:
 
         monkeypatch.delenv("FORWARDED_ALLOW_IPS", raising=False)
         _, server = self._server(["--run_gunicorn"] if gunicorn else [])
-        mode: Final = rust_forward_mode(python_spec(("litellm",), 17, 45555, server, {}).env)
+        mode: Final = rust_forward_mode(python_spec(("litellm",), 17, 45555, server).env_overrides)
         trusted: Final = (
             GunicornConfig().forwarded_allow_ips
             if gunicorn
